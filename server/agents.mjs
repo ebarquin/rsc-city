@@ -13,6 +13,8 @@ import { isPicture, foldersOf } from './attach.mjs';
 import { hide, unhide, TRASH_DIR, rememberSession, sessionInfo, tagOf, setTag } from './state.mjs';
 
 const HOME = os.homedir();
+export const OLLAMA_MODEL_PREFIX = '@ollama/';
+const OLLAMA_DEFAULT = 'http://127.0.0.1:11434';
 
 export const MODELS = {
   claude: [
@@ -26,6 +28,44 @@ export const MODELS = {
   antigravity: [{ id: '', label: 'Session model' }], // and the ones seen in your conversations: its own list needs the network
 };
 export const providerOf = (p) => (Object.hasOwn(MODELS, p) ? p : 'claude');
+export function modelOf(value) {
+  const id = typeof value === 'string' ? value : '';
+  if (id.startsWith(OLLAMA_MODEL_PREFIX) && id.length > OLLAMA_MODEL_PREFIX.length) return { id, model: id.slice(OLLAMA_MODEL_PREFIX.length), localProvider: 'ollama' };
+  return { id, model: id, localProvider: '' };
+}
+
+function ollamaUrl() {
+  const value = process.env.OLLAMA_HOST || OLLAMA_DEFAULT;
+  return /^https?:\/\//.test(value) ? value.replace(/\/$/, '') : `http://${value}`.replace(/\/$/, '');
+}
+
+let ollamaCache = { url: '', at: 0, value: { available: false, models: [] } };
+export async function ollamaInfo() {
+  const url = ollamaUrl();
+  if (ollamaCache.url === url && Date.now() - ollamaCache.at < 5000) return ollamaCache.value;
+  let value = { available: false, models: [] };
+  try {
+    const response = await fetch(`${url}/api/tags`, { signal: AbortSignal.timeout(800) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const body = await response.json();
+    const names = Array.isArray(body?.models) ? body.models.map((m) => m?.name || m?.model).filter((m) => typeof m === 'string' && m) : [];
+    value = { available: true, models: [...new Set(names)] };
+  } catch { /* Ollama is optional: normal Codex remains available. */ }
+  ollamaCache = { url, at: Date.now(), value };
+  return value;
+}
+
+export async function modelsFor(provider) {
+  const base = MODELS[provider] || MODELS.claude;
+  if (provider !== 'codex') return base;
+  const local = await ollamaInfo();
+  return [...base, ...local.models.map((model) => ({ id: OLLAMA_MODEL_PREFIX + model, label: `Ollama · ${model}` }))];
+}
+
+export function modelAllowed(provider, id) {
+  const parsed = modelOf(id);
+  return provider === 'codex' && parsed.localProvider === 'ollama' ? parsed : (MODELS[provider] || []).some((m) => m.id === id) ? parsed : { id: '', model: '', localProvider: '' };
+}
 export function sawModel(m) { const l = MODELS.antigravity; if (m && /^[\w.:/-]{2,80}$/.test(m) && l.length < 12 && !l.some((x) => x.id === m)) l.push({ id: m, label: m }); }
 try {
   const cache = JSON.parse(fs.readFileSync(path.join(HOME, '.codex', 'models_cache.json'), 'utf8'));
@@ -158,7 +198,20 @@ export function stop(id) {
 // the city is closing: the agents launched from it stop too
 export function stopAll() { for (const child of new Set(running.values())) child.kill('SIGINT'); running.clear(); }
 
-export function send({ provider, id, cwd, text, model, mode, fresh, fork, rid, tag, files = [] }, write, end) {
+export function codexArgs({ id, model, localProvider = '', mode, fresh, files = [] }) {
+  const args = ['exec', '--json', '--skip-git-repo-check'];
+  if (localProvider === 'ollama') args.push('--oss', '--local-provider', 'ollama');
+  if (model) args.push('-m', model);
+  if (mode === 'bypass') args.push('--dangerously-bypass-approvals-and-sandbox');
+  else if (mode === 'read-only') args.push('-s', 'read-only');
+  else args.push('-s', 'workspace-write');
+  const pics = files.filter((f) => !f.includes(',') && isPicture(f)).map((f) => `--image=${f}`); // a comma would split the path in two
+  if (!fresh && id) args.push('resume', ...pics, id); else args.unshift(args.shift(), ...pics);
+  args.push('-');
+  return args;
+}
+
+export function send({ provider, id, cwd, text, model, localProvider = '', mode, fresh, fork, rid, tag, files = [] }, write, end) {
   if (!cwd || !fs.existsSync(cwd)) { write({ type: 'error', text: "I can't find the agent's folder." }); return end(); }
   let cmd, args, input = text;
   const theirs = foldersOf(fresh ? '' : id, files);
@@ -181,14 +234,8 @@ export function send({ provider, id, cwd, text, model, mode, fresh, fork, rid, t
     input = JSON.stringify({ event: 'user', message: { content: text } }) + '\n';
   } else {
     cmd = 'codex';
-    args = ['exec', '--json', '--skip-git-repo-check'];
-    if (model) args.push('-m', model);
-    if (mode === 'bypass') args.push('--dangerously-bypass-approvals-and-sandbox');
-    else if (mode === 'read-only') args.push('-s', 'read-only');
-    else args.push('-s', 'workspace-write');
-    const pics = files.filter((f) => !f.includes(',') && isPicture(f)).map((f) => `--image=${f}`); // a comma would split the path in two
-    if (!fresh && id) args.push('resume', ...pics, id); else args.unshift(args.shift(), ...pics);
-    args.push('-');
+    if (!localProvider && id) localProvider = sessionInfo(id)?.localProvider || '';
+    args = codexArgs({ id, model, localProvider, mode, fresh, files });
   }
   const child = spawn(cmd, args, { cwd, env: { ...cleanEnv(), [LAUNCHED]: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
   const key = id || 'new:' + Date.now();
@@ -230,7 +277,7 @@ export function send({ provider, id, cwd, text, model, mode, fresh, fork, rid, t
         if (ev.type === 'init') {
           newId = ev.sessionId;
           if (newId) running.set(newId, child);
-          if (newId) rememberSession(newId, { cwd, model: ev.model, mode: ev.mode, mcps: ev.mcps, tools: ev.tools, skills: ev.skills, attached: theirs });
+          if (newId) rememberSession(newId, { cwd, model: ev.model || model, localProvider, mode: ev.mode, mcps: ev.mcps, tools: ev.tools, skills: ev.skills, attached: theirs });
           // the tag: the one you gave it when creating it, or the one of the session this one comes from
           const label = tag || (id && id !== newId ? tagOf(id) : '');
           if (newId && label) setTag(newId, label);

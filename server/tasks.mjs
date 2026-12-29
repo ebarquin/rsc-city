@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { boards, saveState, hiddenInfo } from './state.mjs';
-import { isRunning, MODELS, MODES, providerOf } from './agents.mjs';
+import { isRunning, MODES, providerOf, modelAllowed, modelOf } from './agents.mjs';
 import { post, onItsWay } from './windows.mjs';
 
 const MAX_TEXT = 2000, MAX_CARDS = 200, KEEP_DONE = 40;
@@ -83,7 +83,7 @@ export function startTask(project, id, { agent, provider, model, mode }, onChang
   if (!c) throw new Error('That card is no longer there');
   if (c.state === 'doing') throw new Error('An agent already has that card');
   provider = agent?.provider || providerOf(provider);
-  model = MODELS[provider].some((m) => m.id === model) ? model : '';
+  model = modelAllowed(provider, model).id || '';
   mode = MODES[provider].some((m) => m.id === mode) ? mode : '';
   delete c.error; delete c.doneAt; delete c.result; delete c.held;
   if (agent) {
@@ -116,7 +116,8 @@ function launch(project, c, { agent, provider, model, mode }, onChange) {
     if (c.agentId) hold(project, c.agentId, 'The previous one failed');
     delete c.agentId; saveState(); onChange();
   };
-  post({ lost: failed, provider, id: agent?.id, cwd: agent?.cwd || project, text: c.text, model, mode, fresh: !agent, tag: agent ? '' : c.tag }, (ev) => {
+  const selected = modelOf(model);
+  post({ lost: failed, provider, id: agent?.id, cwd: agent?.cwd || project, text: c.text, model: selected.model, localProvider: selected.localProvider, mode, fresh: !agent, tag: agent ? '' : c.tag }, (ev) => {
     if (ev.type === 'init' && ev.sessionId) {
       if (agent && ev.sessionId !== agent.id) for (const t of queueOf(project, agent.id)) t.agentId = ev.sessionId; // it goes on in another session: the queue goes with it
       c.agentId = ev.sessionId; saveState(); onChange();

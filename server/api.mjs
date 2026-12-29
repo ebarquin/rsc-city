@@ -4,8 +4,8 @@ import { createReadStream } from 'node:fs';
 import { pipeline } from 'node:stream';
 import { collect, knownProject } from './collect.mjs';
 import { brainGraph, noteDetail } from './brain.mjs';
-import { TOKEN, hiddenList, setTag } from './state.mjs';
-import { capabilities, stop, isRunning, markStopped, remove, restore, openPath, MODELS, MODES, providerOf, sawModel } from './agents.mjs';
+import { TOKEN, hiddenList, setTag, sessionInfo } from './state.mjs';
+import { capabilities, stop, isRunning, markStopped, remove, restore, openPath, MODES, providerOf, sawModel, modelOf, modelAllowed, modelsFor, ollamaInfo } from './agents.mjs';
 import { history, detail, stampOf } from './history.mjs';
 import { missingAgy } from './antigravity.mjs';
 import { version, updateInfo, updateAction } from './update.mjs';
@@ -198,7 +198,7 @@ export async function handleApi(req, res) {
       const now = { stamp, running: isRunning(agent.id), way, inbox: way === 'deaf' && hasInbox(), letters: same ? letters : lettersOf(agent.id, h.messages), status: agent.status, activity: agent.activity, asks: isWaiting(agent.id) || (agent.provider === 'antigravity' && agent.status === 'help' && /^Needs your permission/.test(agent.activity)), ...lack(agent.provider) };
       if (q('live')) { json(res, 200, { ...now, ...(same ? {} : h) }); return true; }
       const caps = await capabilities(agent.provider, project.path, agent.id);
-      json(res, 200, { ...h, ...caps, ...now, models: MODELS[agent.provider], modes: MODES[agent.provider], cwd: agent.cwd, project: project.path });
+      json(res, 200, { ...h, ...caps, ...now, models: await modelsFor(agent.provider), modes: MODES[agent.provider], cwd: agent.cwd, project: project.path });
       return true;
     }
     // the conversation further back, and what a step ran, answered and changed
@@ -215,7 +215,7 @@ export async function handleApi(req, res) {
       const project = q('project');
       const provider = providerOf(q('provider'));
       if (!knownProject(project)) { json(res, 404, { error: 'Unknown project' }); return true; }
-      json(res, 200, { messages: [], meta: {}, ...lack(provider), ...(await capabilities(provider, project, null)), models: MODELS[provider], modes: MODES[provider], cwd: project, project });
+      json(res, 200, { messages: [], meta: {}, ...lack(provider), ...(await capabilities(provider, project, null)), models: await modelsFor(provider), modes: MODES[provider], ollama: provider === 'codex' ? await ollamaInfo() : undefined, cwd: project, project });
       return true;
     }
     if (url.pathname === '/api/agent/send' && isPost) {
@@ -228,16 +228,27 @@ export async function handleApi(req, res) {
         cwd = c && (c === data.project || c.startsWith(data.project + path.sep)) ? c : data.project;
       }
       if (lack(provider).missing) { json(res, 409, NO_AGY()); return true; }
+      const selected = modelOf(data.model);
+      const remembered = data.id ? sessionInfo(data.id) : null;
+      const localProvider = selected.localProvider || (!data.model && remembered?.localProvider) || '';
+      if (localProvider === 'ollama') {
+        const info = await ollamaInfo();
+        if (!info.available) { json(res, 409, { error: 'Ollama no está disponible. Inicia Ollama y vuelve a intentarlo.' }); return true; }
+        if (selected.model && !info.models.includes(selected.model) && !(!data.model && remembered?.model === selected.model)) {
+          json(res, 409, { error: `El modelo de Ollama «${selected.model}» ya no está instalado.` }); return true;
+        }
+      }
       const given = Array.isArray(data.files) ? data.files : [], files = given.slice(0, MAX_FILES).map((f) => find(f || {}));
       if (!cwd || (!String(data.text || '').trim() && !given.length)) { json(res, 400, { error: 'The agent or the message is missing' }); return true; }
       if (given.length > MAX_FILES) { json(res, 400, { error: 'Ten files at most in each message' }); return true; }
       if (files.includes(null)) { json(res, 409, { error: 'That file is no longer there' }); return true; }
-      const model = MODELS[provider].some((m) => m.id === data.model) ? data.model : '';
+      const allowed = modelAllowed(provider, data.model);
+      const model = allowed.model || (!data.model && localProvider === 'ollama' ? remembered?.model || '' : '');
       const mode = MODES[provider].some((m) => m.id === data.mode) ? data.mode : '';
       res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' });
       // If you close the window the agent keeps working: only the stop button stops it.
       const rid = typeof data.rid === 'string' ? data.rid.slice(0, 64) : '';
-      post({ provider, id: data.id, cwd, text: compose(provider, String(data.text || ''), files), files, model, mode, fresh: !!data.fresh || !data.id, fork: !!data.fork, rid, tag: typeof data.tag === 'string' ? data.tag : '' },
+      post({ provider, id: data.id, cwd, text: compose(provider, String(data.text || ''), files), files, model, localProvider, mode, fresh: !!data.fresh || !data.id, fork: !!data.fork, rid, tag: typeof data.tag === 'string' ? data.tag : '' },
         (ev) => { if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(ev) + '\n'); },
         () => { if (!res.writableEnded) res.end(); });
       return true;
@@ -267,6 +278,12 @@ export async function handleApi(req, res) {
           const found = data.agentId ? findAgent(data.provider, data.agentId) : null;
           if (data.agentId && found?.project.path !== project) throw new Error('That agent does not belong to this project');
           if (lack(found?.agent.provider || data.provider).missing) { json(res, 409, NO_AGY()); return true; }
+          const selected = modelOf(data.model);
+          if (selected.localProvider === 'ollama') {
+            const info = await ollamaInfo();
+            if (!info.available) { json(res, 409, { error: 'Ollama no está disponible. Inicia Ollama y vuelve a intentarlo.' }); return true; }
+            if (!info.models.includes(selected.model)) { json(res, 409, { error: `El modelo de Ollama «${selected.model}» ya no está instalado.` }); return true; }
+          }
           state = startTask(project, data.id, { ...data, agent: found?.agent }, pushTasks);
         } else throw new Error('Unknown action');
       } catch (e) { json(res, 400, { error: e.message }); return true; }

@@ -1,9 +1,15 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 process.env.OLLAMA_HOST = 'http://ollama-test.invalid';
-globalThis.fetch = async (url) => {
-  assert.equal(url, 'http://ollama-test.invalid/api/tags');
-  return new Response(JSON.stringify({ models: [{ name: 'llama3.2:latest' }, { model: 'qwen2.5-coder:14b' }] }), { status: 200 });
+globalThis.fetch = async (url, options = {}) => {
+  if (url === 'http://ollama-test.invalid/api/tags') return new Response(JSON.stringify({ models: [{ name: 'llama3.2:latest' }, { model: 'qwen2.5-coder:14b' }] }), { status: 200 });
+  if (url === 'http://ollama-test.invalid/api/show') {
+    const model = JSON.parse(options.body).model;
+    return new Response(JSON.stringify(model === 'llama3.2:latest'
+      ? { capabilities: ['tools', 'thinking'], thinking: { values: ['low', 'medium'] } }
+      : { capabilities: ['tools'] }), { status: 200 });
+  }
+  throw new Error(`unexpected URL ${url}`);
 };
 const { modelOf, modelsFor, ollamaInfo, codexArgs } = await import('../server/agents.mjs');
 
@@ -11,11 +17,10 @@ after(() => { delete globalThis.fetch; });
 
 test('discovers installed Ollama models without changing the Codex provider', async () => {
   const info = await ollamaInfo();
-  assert.deepEqual(info, { available: true, models: ['llama3.2:latest', 'qwen2.5-coder:14b'] });
+  assert.deepEqual(info, { available: true, models: ['llama3.2:latest'], incompatible: ['qwen2.5-coder:14b'] });
   const models = await modelsFor('codex');
-  assert.deepEqual(models.slice(-2), [
+  assert.deepEqual(models.slice(-1), [
     { id: '@ollama/llama3.2:latest', label: 'Ollama · llama3.2:latest' },
-    { id: '@ollama/qwen2.5-coder:14b', label: 'Ollama · qwen2.5-coder:14b' },
   ]);
 });
 

@@ -39,17 +39,25 @@ function ollamaUrl() {
   return /^https?:\/\//.test(value) ? value.replace(/\/$/, '') : `http://${value}`.replace(/\/$/, '');
 }
 
-let ollamaCache = { url: '', at: 0, value: { available: false, models: [] } };
+let ollamaCache = { url: '', at: 0, value: { available: false, models: [], incompatible: [] } };
 export async function ollamaInfo() {
   const url = ollamaUrl();
   if (ollamaCache.url === url && Date.now() - ollamaCache.at < 5000) return ollamaCache.value;
-  let value = { available: false, models: [] };
+  let value = { available: false, models: [], incompatible: [] };
   try {
     const response = await fetch(`${url}/api/tags`, { signal: AbortSignal.timeout(800) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const body = await response.json();
     const names = Array.isArray(body?.models) ? body.models.map((m) => m?.name || m?.model).filter((m) => typeof m === 'string' && m) : [];
-    value = { available: true, models: [...new Set(names)] };
+    const checked = await Promise.all([...new Set(names)].map(async (model) => {
+      try {
+        const detail = await fetch(`${url}/api/show`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }), signal: AbortSignal.timeout(800) }).then((r) => r.ok ? r.json() : null);
+        const caps = Array.isArray(detail?.capabilities) ? detail.capabilities : [];
+        const thinking = Array.isArray(detail?.thinking?.values) && detail.thinking.values.some((v) => v !== false);
+        return { model, compatible: caps.includes('tools') && (caps.includes('thinking') || thinking) };
+      } catch { return { model, compatible: false }; }
+    }));
+    value = { available: true, models: checked.filter((x) => x.compatible).map((x) => x.model), incompatible: checked.filter((x) => !x.compatible).map((x) => x.model) };
   } catch { /* Ollama is optional: normal Codex remains available. */ }
   ollamaCache = { url, at: Date.now(), value };
   return value;

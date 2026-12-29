@@ -235,7 +235,8 @@ export async function handleApi(req, res) {
         const info = await ollamaInfo();
         if (!info.available) { json(res, 409, { error: 'Ollama no está disponible. Inicia Ollama y vuelve a intentarlo.' }); return true; }
         if (selected.model && !info.models.includes(selected.model) && !(!data.model && remembered?.model === selected.model)) {
-          json(res, 409, { error: `El modelo de Ollama «${selected.model}» ya no está instalado.` }); return true;
+          const reason = info.incompatible?.includes(selected.model) ? 'no es compatible con Codex OSS (necesita thinking y herramientas)' : 'ya no está instalado';
+          json(res, 409, { error: `El modelo de Ollama «${selected.model}» ${reason}.` }); return true;
         }
       }
       const given = Array.isArray(data.files) ? data.files : [], files = given.slice(0, MAX_FILES).map((f) => find(f || {}));
@@ -282,7 +283,10 @@ export async function handleApi(req, res) {
           if (selected.localProvider === 'ollama') {
             const info = await ollamaInfo();
             if (!info.available) { json(res, 409, { error: 'Ollama no está disponible. Inicia Ollama y vuelve a intentarlo.' }); return true; }
-            if (!info.models.includes(selected.model)) { json(res, 409, { error: `El modelo de Ollama «${selected.model}» ya no está instalado.` }); return true; }
+            if (!info.models.includes(selected.model)) {
+              const reason = info.incompatible?.includes(selected.model) ? 'no es compatible con Codex OSS (necesita thinking y herramientas)' : 'ya no está instalado';
+              json(res, 409, { error: `El modelo de Ollama «${selected.model}» ${reason}.` }); return true;
+            }
           }
           state = startTask(project, data.id, { ...data, agent: found?.agent }, pushTasks);
         } else throw new Error('Unknown action');
